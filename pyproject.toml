@@ -1,0 +1,57 @@
+[project]
+name = "fiagent"
+version = "0.1.0"
+description = "fiAgent：基于显式 LangGraph StateGraph 的通用 Agent 框架"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "langchain>=1.0,<2",
+    "langchain-core>=1.0,<2",
+    "langgraph>=1.0,<2",
+    # 默认模型厂商 SDK：更换厂商只需改配置层的 model 字段，并安装对应 SDK。
+    "langchain-openai>=1.0,<2",
+    "langchain-anthropic>=1.0,<2",
+    # 持久化会话（SQLite / PostgreSQL checkpointer）
+    "langgraph-checkpoint-sqlite>=3.0",
+    "langgraph-checkpoint-postgres>=3.0",
+    "psycopg[binary]>=3.2",
+    "psycopg-pool>=3.2",
+    "pydantic>=2.7",
+    "pydantic-settings>=2.4",
+    "cryptography>=50.0.2",
+    "mcp>=1.24,<2",
+]
+
+[project.scripts]
+fiagent = "fiagent.main:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+    "httpx>=0.27",
+]
+# Web 前端的服务端（FastAPI + SSE）：uv sync --group web
+web = [
+    "fastapi>=0.115",
+    "uvicorn>=0.30",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["fiagent"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-q"
+markers = [
+    "integration: 需要外部 PostgreSQL（AGENT_TEST_PG_DSN）",
+]
+filterwarnings = [
+    # 上游已知噪音（langgraph + langchain-core）：ToolRuntime.context 是未解析的
+    # TypeVar，工具入参校验时 pydantic 序列化会发 UserWarning；注入值本身工作正常。
+    "ignore:Pydantic serializer warnings:UserWarning",
+]

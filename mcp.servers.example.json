@@ -1,0 +1,40 @@
+{
+  "_comment": [
+    "MCP server 配置示例：复制为 mcp.servers.json 后按需修改。",
+    "用途：让助手具备外部工具。配置只由开发者维护，页面上没有任何修改入口。",
+    "完整说明见 docs/mcp.md。",
+    "字段：",
+    "  transport  stdio（本地子进程，默认由 command 推断）/ http（Streamable HTTP，由 url 推断）",
+    "  command    仅 stdio：可执行文件，不经 shell 解释",
+    "  args       仅 stdio：参数数组",
+    "  env        仅 stdio：追加给子进程的环境变量；不继承父进程完整环境",
+    "  cwd        仅 stdio：工作目录，相对路径按本文件所在目录解析",
+    "  url        仅 http：端点地址",
+    "  headers    仅 http：请求头，值支持 ${ENV_VAR} 占位",
+    "  approval   调用前是否需要人工审批，默认 true",
+    "  approval_exclude   approval=true 时免审批的裸工具名清单",
+    "  idempotency_arg   服务端接受的幂等键参数名；配了才允许传输层重试",
+    "  retry      该 server 全部工具是否可在传输层失败时重试，默认 false",
+    "  retry_tools      retry=false 时允许重试的裸工具名清单",
+    "  retry_exclude    retry=true 时排除的裸工具名清单",
+    "  enabled    是否启用，默认 true",
+    "  timeout_seconds  单次调用超时，缺省用 MCP_TOOL_CALL_TIMEOUT_SECONDS"
+  ],
+  "servers": {
+    "fs": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-filesystem", "/srv/mcp-data"],
+      "approval": true,
+      "enabled": false
+    },
+    "metrics": {
+      "transport": "http",
+      "url": "https://mcp.internal.example.com/mcp",
+      "headers": {
+        "Authorization": "Bearer ${MCP_METRICS_TOKEN}"
+      },
+      "approval": false,
+      "enabled": false
+    }
+  }
+}
