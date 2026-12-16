@@ -41,6 +41,8 @@ def _settings(tmp_path: Path, **overrides) -> Settings:
         "checkpointer_type": "memory",
         "web_sessions_path": tmp_path / "sessions.json",
         "web_frontend_dist": tmp_path / "no-dist",
+        # 隔离本机真实的自定义模型目录，否则 /api/models 会读到用户数据
+        "web_model_profiles_dir": tmp_path / "profiles",
         "agent_state_root": tmp_path / "state",
     }
     values.update(overrides)
@@ -221,7 +223,7 @@ def test_chat_accepts_selected_model(tmp_path: Path) -> None:
     ) as response:
         assert response.status_code == 200
         events = _parse_sse("".join(response.iter_text()))
-    assert events[-1] == {"type": "done", "content": "你好。"}
+    assert events[-1]["content"] == "你好。"
 
 
 def test_chat_rejects_unknown_model(tmp_path: Path) -> None:

@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 
 from langchain_core.messages import AIMessage
@@ -38,8 +39,8 @@ def _agent(settings: Settings, model):
     return build_agent(settings, model=model, checkpointer=build_checkpointer(settings))
 
 
-def _context_config(settings: Settings, thread_id: str):
-    context = RuntimeContext(settings=settings, thread_id=thread_id)
+def _context_config(settings: Settings, thread_id: str, model_id: str = ""):
+    context = RuntimeContext(settings=settings, thread_id=thread_id, model_id=model_id)
     return context, {"configurable": context.configurable()}
 
 
@@ -75,6 +76,74 @@ def test_nonstreaming_model_still_produces_done(tmp_path: Path) -> None:
     assert events[0]["content"] == "你好呀"
 
 
+def test_done_reports_model_and_output_speed(tmp_path: Path) -> None:
+    """``done`` 带本轮模型与输出速度：模型取运行配置的标识，token 按字符估算。"""
+    settings = _settings(tmp_path)
+    answer = "输出统计八个字"
+    agent = _agent(
+        settings,
+        ChunkedChatModel(
+            chunk_delay=0.01,
+            script=[AIMessage(content=answer, id="a1")],
+        ),
+    )
+    context, config = _context_config(settings, "t-stats", model_id="custom:m1")
+
+    events = _collect(
+        runner.iter_agent_events(agent, context, config, {"messages": [{"role": "user", "content": "你好"}]})
+    )
+
+    stats = events[-1]["stats"]
+    # 消息 id 由框架落库时生成（不是脚本里给的 id），历史恢复靠它回填这一行
+    assert stats["message_id"]
+    assert stats["model"] == "custom:m1"
+    # 假模型不回 usage：按字符数折算（向上取整），并标记为估算值
+    assert stats["estimated"] is True
+    assert stats["output_tokens"] == math.ceil(
+        len(answer) / settings.agent_token_chars_per_token
+    )
+    assert stats["generation_ms"] > 0
+    assert stats["tokens_per_second"] > 0
+    assert stats["first_token_ms"] >= 0
+
+
+def test_model_label_prefers_response_metadata() -> None:
+    """厂商回填的 model_name 优先于运行配置里的模型标识。"""
+    message = AIMessage(content="x", response_metadata={"model_name": "deepseek-chat"})
+    assert runner._model_label(message, None) == "deepseek-chat"
+    context = RuntimeContext(settings=None, model_id="custom:abc")
+    assert runner._model_label(AIMessage(content="x"), context) == "custom:abc"
+
+
+def test_usage_metadata_overrides_estimate(tmp_path: Path) -> None:
+    """厂商回了 ``usage_metadata`` 时用实测 token，不再按字符估算。"""
+
+    class _UsageModel(ScriptedChatModel):
+        def _stream(self, messages, stop=None, run_manager=None, **kwargs):  # noqa: ANN001, ANN003
+            from langchain_core.messages import AIMessageChunk
+            from langchain_core.outputs import ChatGenerationChunk
+
+            self.seen_messages.append(list(messages))
+            yield ChatGenerationChunk(
+                message=AIMessageChunk(
+                    content="你好",
+                    usage_metadata={"input_tokens": 5, "output_tokens": 42, "total_tokens": 47},
+                )
+            )
+
+    settings = _settings(tmp_path)
+    agent = _agent(settings, _UsageModel(script=[AIMessage(content="你好", id="a1")]))
+    context, config = _context_config(settings, "t-usage")
+
+    events = _collect(
+        runner.iter_agent_events(agent, context, config, {"messages": [{"role": "user", "content": "你好"}]})
+    )
+
+    stats = events[-1]["stats"]
+    assert stats["output_tokens"] == 42
+    assert stats["estimated"] is False
+
+
 def test_thinking_stream_emits_reasoning_before_answer(tmp_path: Path) -> None:
     """扩展思考：``thinking`` 块以 ``reasoning`` 事件增量输出，且不混进回答。"""
     settings = _settings(tmp_path)
@@ -94,7 +163,9 @@ def test_thinking_stream_emits_reasoning_before_answer(tmp_path: Path) -> None:
     answer = "".join(event["content"] for event in events if event["type"] == "token")
     assert answer == "答案是 42。"
     assert model.reasoning not in answer, "思考内容不能混进回答 token"
-    assert events[-1] == {"type": "done", "content": "答案是 42。"}
+    assert events[-1]["content"] == "答案是 42。"
+    # 思考也算模型产出：统计里包含 reasoning 的字符数
+    assert events[-1]["stats"]["message_id"]
 
 
 def test_done_never_replays_previous_turn_answer(tmp_path: Path) -> None:
@@ -123,7 +194,7 @@ def test_done_never_replays_previous_turn_answer(tmp_path: Path) -> None:
     first = _collect(
         runner.iter_agent_events(agent, context, config, {"messages": [{"role": "user", "content": "第一个问题"}]})
     )
-    assert first[-1] == {"type": "done", "content": "第一轮的回答。"}
+    assert first[-1]["content"] == "第一轮的回答。"
 
     second = _collect(
         runner.iter_agent_events(agent, context, config, {"messages": [{"role": "user", "content": "第二个问题"}]})

@@ -70,7 +70,18 @@ def build_model(
             kwargs["api_key"] = credentials.api_key
         if credentials.base_url:
             kwargs["base_url"] = credentials.base_url
-    return init_chat_model(target, **kwargs)
+    provider = target.split(":", 1)[0].strip().lower()
+    trace_http: Any = None
+    if settings.trace_enabled:
+        # 延迟导入：trace 关闭时不加载抓取层。
+        from ..tracing import http as trace_http_module
+
+        trace_http = trace_http_module
+        kwargs.update(trace_http.trace_client_kwargs(provider))
+    model = init_chat_model(target, **kwargs)
+    if trace_http is not None:
+        trace_http.instrument_model(model, provider)
+    return model
 
 
 def build_agent(

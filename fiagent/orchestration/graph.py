@@ -122,6 +122,40 @@ def _context_of(runtime: Any, settings: Settings) -> RuntimeContext:
     return context if isinstance(context, RuntimeContext) else RuntimeContext(settings=settings)
 
 
+def _tool_schema(tool: BaseTool) -> dict[str, Any]:
+    """把工具收敛成可 JSON 化的 Schema 快照（轨迹页展示工具目录用）。"""
+    schema = getattr(tool, "args_schema", None)
+    parameters: Any = {}
+    if schema is not None:
+        try:
+            parameters = schema.model_json_schema()
+        except Exception:
+            parameters = {}
+    if not parameters:
+        parameters = getattr(tool, "args", {}) or {}
+    return {
+        "name": str(getattr(tool, "name", "") or ""),
+        "description": str(getattr(tool, "description", "") or ""),
+        "parameters": parameters,
+    }
+
+
+def note_trace_tools(context: RuntimeContext, tools: list[BaseTool]) -> None:
+    """把本轮最终可见工具 Schema 投递给上下文里的 trace callbacks。
+
+    LangChain 的 ``on_chat_model_start`` 不保证在 ``invocation_params`` 里带
+    bound tools；在模型调用前显式投递，保证轨迹记录的是 Schema 收窄后的集合。
+    """
+    callbacks = getattr(context, "trace_callbacks", None) or []
+    if not callbacks:
+        return
+    schemas = [_tool_schema(tool) for tool in tools]
+    for callback in callbacks:
+        note = getattr(callback, "note_tools", None)
+        if callable(note):
+            note(schemas)
+
+
 def _last_ai_message(state: OrchestrationState) -> AIMessage | None:
     """取状态里最后一条 AI 消息（条件路由与审批都基于它）。"""
     for message in reversed(state.get("messages") or []):
@@ -249,13 +283,15 @@ def build_graph(
         用户中断由 :class:`fiagent.session.cancellation.TurnCancellation` 协作式传播：
         每次取块前检查一次，已取消就抛 :class:`TurnCancelled`，由 ``recover`` 直接收尾。
         """
-        cancellation = _context_of(runtime, settings).cancellation
+        context = _context_of(runtime, settings)
+        cancellation = context.cancellation
         if cancellation is not None:
             cancellation.raise_if_cancelled()
         names = state.get("visible_tools")
         if names is None:
             names = [tool.name for tool in tools]
         visible = [tool for tool in tools if tool.name in names]
+        note_trace_tools(context, visible)
         bound = model.bind_tools(visible) if visible else model
         messages: list[BaseMessage] = [
             SystemMessage(content=state.get("system_prompt") or build_system_prompt(settings)),

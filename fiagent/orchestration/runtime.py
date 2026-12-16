@@ -61,6 +61,9 @@ class RuntimeContext:
     #: 份实例；``None`` 表示未提供，压缩服务按配置自行回退（CLI / 测试路径）。
     compaction_model: Any = None
     compaction_model_id: str = ""
+    #: Trace callbacks（仅 Web 的轨迹请求注入）。压缩摘要复用同一组
+    #: callback，才能把压缩模型请求也纳入轨迹。
+    trace_callbacks: list[Any] | None = None
 
     @property
     def root(self) -> Path:

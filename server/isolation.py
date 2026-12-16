@@ -68,6 +68,8 @@ class UserSpace:
     sessions_path: Path
     #: 会话注册表库（``sessions.db``），是唯一事实来源。
     sessions_db_path: Path
+    #: 轨迹事实源与投影（``traces.db``），随会话删除/保留期清理。
+    traces_db_path: Path
     checkpoints_path: Path
 
 
@@ -96,6 +98,7 @@ def user_space(
         state_dir=state_dir,
         sessions_path=state_dir / LEGACY_SESSIONS_FILE,
         sessions_db_path=state_dir / SESSIONS_DB_NAME,
+        traces_db_path=state_dir / "traces.db",
         checkpoints_path=state_dir / CHECKPOINTS_FILE,
     )
 

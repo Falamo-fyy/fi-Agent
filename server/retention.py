@@ -87,6 +87,7 @@ def purge_expired(settings: Settings, *, now: float | None = None, checkpointer=
                     thread_id,
                     checkpointer=checkpointer,
                 )
+                _delete_traces(space.traces_db_path, thread_id)
             except Exception as exc:  # noqa: BLE001
                 log.warning("会话清理失败 %s/%s：%s", user_dir.name, thread_id, exc)
         total += removed_here
@@ -153,6 +154,7 @@ def enforce_cap(
                     thread_id,
                     checkpointer=checkpointer,
                 )
+                _delete_traces(space.traces_db_path, thread_id)
             except Exception as exc:  # noqa: BLE001 - 注册表已删，检查点失败不回滚
                 log.warning("会话数量裁剪删除检查点失败 %s/%s：%s", user_dir.name, thread_id, exc)
         total += len(evicted)
@@ -204,3 +206,13 @@ def _delete_checkpoints(
             conn.close()
     except Exception as exc:  # noqa: BLE001 - 检查点删除失败不回滚注册表删除
         log.warning("检查点清理失败 %s：%s", thread_id, exc)
+
+
+def _delete_traces(path: Path, thread_id: str) -> None:
+    """删除会话对应的轨迹行；库不存在时什么都不做。"""
+    try:
+        from fiagent.tracing.store import delete_thread_traces
+
+        delete_thread_traces(path, thread_id)
+    except Exception as exc:  # noqa: BLE001 - 轨迹清理失败不影响会话清理
+        log.warning("轨迹清理失败 %s：%s", thread_id, exc)

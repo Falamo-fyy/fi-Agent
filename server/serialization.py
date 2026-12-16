@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -16,12 +17,16 @@ def serialize_messages(
     *,
     root: Path | None = None,
     mode: SanitizeMode | str = SanitizeMode.RELATIVE,
+    stats_by_message: Mapping[str, dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """把 LangChain 消息列表收敛成前端渲染所需的最小 JSON 形态。
 
     ``root`` / ``mode`` 用于清洗存量文本：历史消息是写入时落库的，不会经过工具中间件，
     旧版本存的物理路径只能在这一层抹掉。用户自己输入的内容不做处理——那是用户的原话，
     改写它会让历史与用户当时的输入不一致，也不属于服务器信息泄露。
+
+    ``stats_by_message`` 是每轮模型 / 输出速度（按消息 id 索引）：命中时挂在对应的
+    助手消息上，刷新页面后气泡底部仍能显示这一行；没有记录的旧消息就不带该字段。
     """
     from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
@@ -66,6 +71,9 @@ def serialize_messages(
             ]
             if tool_calls:
                 item["tool_calls"] = tool_calls
+            stats = (stats_by_message or {}).get(str(getattr(message, "id", "") or ""))
+            if stats:
+                item["stats"] = stats
             items.append(item)
         elif isinstance(message, ToolMessage):
             content = sanitize_paths(text_of(message), root, mode, layer="history.tool_result")

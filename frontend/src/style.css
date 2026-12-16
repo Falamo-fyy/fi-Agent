@@ -152,12 +152,20 @@ body {
   position: relative;
 }
 
-/* 侧栏收起后，主区左上角的展开按钮 */
+/* 二级顶栏：Chat / 轨迹切换 + 工作区入口；正文区从它下边缘开始 */
+.main-topbar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  height: 46px;
+  padding: 0 18px;
+  border-bottom: 1px solid var(--line);
+  background: var(--page-bg);
+}
+
+/* 侧栏收起后，顶栏左侧的展开按钮 */
 .sidebar-expand {
-  position: absolute;
-  top: 14px;
-  left: 14px;
-  z-index: 20;
   color: var(--muted);
 }
 
@@ -433,10 +441,7 @@ body {
 
 /* ------------------------------------------------- 右侧工作区抽屉（官方 Drawer） */
 .workspace-trigger {
-  position: absolute;
-  top: 14px;
-  right: 18px;
-  z-index: 20;
+  margin-left: auto;
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -450,6 +455,13 @@ body {
 .workspace-trigger:hover {
   background: #f2f3f5;
   color: var(--ink);
+}
+
+/* 轨迹页占满顶栏以下的全部高度（账本自己滚动，不撑高页面） */
+.trajectory-wrap {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
 }
 
 /* 官方 Drawer 是浮层；宽屏下把主区往左推同样的宽度，避免压住靠右的用户气泡

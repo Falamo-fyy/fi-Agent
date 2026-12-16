@@ -7,7 +7,7 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 
-from server import isolation, sessions
+from server import isolation, sessions, turn_stats
 from server.deps import NOT_FOUND_MESSAGE, ServerContext
 from server.models import ModelNotConfiguredError
 from server.runner import pending_approval_requests, pending_question_requests
@@ -97,6 +97,10 @@ def build_router(ctx: ServerContext) -> APIRouter:
             values.get("messages") or [],
             root=context.root,
             mode=settings.path_sanitize_mode,
+            # 每轮模型 / 输出速度：刷新或切回会话后仍能在气泡底部看到同样的一行
+            stats_by_message=turn_stats.stats_by_message(
+                ctx.sessions_path(principal), thread_id
+            ),
         )
         return {
             "thread_id": thread_id,

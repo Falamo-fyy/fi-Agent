@@ -23,7 +23,7 @@ from tests.support import (
 )
 
 
-def _settings(tmp_path: Path) -> Settings:
+def _settings(tmp_path: Path, *, trace_enabled: bool = False) -> Settings:
     return Settings(
         _env_file=None,
         workspace_root=tmp_path,
@@ -32,6 +32,7 @@ def _settings(tmp_path: Path) -> Settings:
         web_sessions_path=tmp_path / "sessions.json",
         web_frontend_dist=tmp_path / "no-dist",
         agent_state_root=tmp_path / "state",
+        trace_enabled=trace_enabled,
     )
 
 
@@ -46,8 +47,8 @@ def _new_thread(client) -> str:
     return str(created["id"])
 
 
-def _client(tmp_path: Path, model) -> TestClient:
-    settings = _settings(tmp_path)
+def _client(tmp_path: Path, model, *, trace_enabled: bool = False) -> TestClient:
+    settings = _settings(tmp_path, trace_enabled=trace_enabled)
     agent = build_agent_injected(settings, model)
     return api_client(create_app(settings, build_checkpointer(settings), agent=agent))
 
@@ -230,4 +231,126 @@ def test_approval_reject(tmp_path: Path) -> None:
     result = resume_events[0]
     assert result["type"] == "tool_result" and result["is_error"] is True
     assert build.exists(), "拒绝后目录必须还在"
+
+
+# ------------------------------------------------------------------ Trace / Trajectory
+def test_trace_records_turn_and_is_visible_via_api(tmp_path: Path) -> None:
+    (_user_root(tmp_path) / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+    model = ChunkedChatModel(
+        script=[
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {"name": "file_view", "args": {"path": "app.py"}, "id": "c1", "type": "tool_call"}
+                ],
+            ),
+            AIMessage(content="文件内容是 VALUE = 1。", id="a1"),
+        ]
+    )
+    client = _client(tmp_path, model, trace_enabled=True)
+    thread_id = _new_thread(client)
+
+    with client.stream(
+        "POST",
+        "/api/chat",
+        json={"thread_id": thread_id, "prompt": "看看 app.py", "trace": True},
+    ) as response:
+        assert response.status_code == 200
+        events = _parse_sse("".join(response.iter_text()))
+    assert events[-1]["type"] == "done"
+
+    page = client.get(f"/api/sessions/{thread_id}/trace").json()
+    assert page["capture"]["enabled"] is True
+    kinds = {record["kind"] for record in page["records"]}
+    assert {"user", "system", "message", "tool"} <= kinds
+    assert page["turns"][0]["status"] == "done"
+
+    message = next(record for record in page["records"] if record["kind"] == "message")
+    detail = client.get(
+        f"/api/sessions/{thread_id}/trace/records/{message['record_id']}"
+    ).json()
+    assert any(part["part"] == "request" for part in detail["parts"])
+    request_part = client.get(
+        f"/api/sessions/{thread_id}/trace/records/{message['record_id']}/parts/request"
+    ).json()
+    assert "看看 app.py" in request_part["content"]
+
+    search = client.get(f"/api/sessions/{thread_id}/trace/search?q=VALUE").json()
+    assert search["record_ids"]
+
+    client.delete(f"/api/sessions/{thread_id}")
+    assert client.get(f"/api/sessions/{thread_id}/trace").status_code == 404
+
+
+def test_trace_approval_resume_keeps_single_turn(tmp_path: Path) -> None:
+    build = _user_root(tmp_path) / "build"
+    build.mkdir(parents=True)
+    model = ChunkedChatModel(
+        script=[
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {"name": "shell", "args": {"command": "rmdir /s /q build"}, "id": "c1", "type": "tool_call"}
+                ],
+            ),
+            AIMessage(content="已删除 build 目录", id="a1"),
+        ]
+    )
+    client = _client(tmp_path, model, trace_enabled=True)
+    thread_id = _new_thread(client)
+
+    with client.stream(
+        "POST",
+        "/api/chat",
+        json={"thread_id": thread_id, "prompt": "删掉 build 目录", "trace": True},
+    ) as response:
+        assert response.status_code == 200
+        events = _parse_sse("".join(response.iter_text()))
+    assert events[-1]["type"] == "approval_required"
+
+    waiting_page = client.get(f"/api/sessions/{thread_id}/trace").json()
+    assert [turn["turn_id"] for turn in waiting_page["turns"]] == ["t1"]
+    assert waiting_page["turns"][0]["status"] == "waiting"
+
+    with client.stream(
+        "POST",
+        f"/api/sessions/{thread_id}/approval",
+        json={"approved": True, "trace": True},
+    ) as response:
+        assert response.status_code == 200
+        resume_events = _parse_sse("".join(response.iter_text()))
+    assert resume_events[-1]["type"] == "done"
+
+    page = client.get(f"/api/sessions/{thread_id}/trace").json()
+    assert [turn["turn_id"] for turn in page["turns"]] == ["t1"]
+    assert page["turns"][0]["status"] == "done"
+    assert page["running"] is False
+    steps = {
+        record["step_index"]
+        for record in page["records"]
+        if record["kind"] == "message" and record["step_index"] is not None
+    }
+    assert {1, 2} <= steps
+
+
+def test_trace_disabled_leaves_no_traces_db(tmp_path: Path) -> None:
+    model = ScriptedChatModel(script=[AIMessage(content="ok")])
+    client = _client(tmp_path, model)
+    thread_id = _new_thread(client)
+
+    with client.stream(
+        "POST",
+        "/api/chat",
+        json={"thread_id": thread_id, "prompt": "你好", "trace": True},
+    ) as response:
+        assert response.status_code == 200
+        events = _parse_sse("".join(response.iter_text()))
+    assert events[-1]["type"] == "done"
+
+    page = client.get(f"/api/sessions/{thread_id}/trace").json()
+    assert page["capture"]["enabled"] is False
+    assert page["records"] == []
+
+    client.delete(f"/api/sessions/{thread_id}")
+    assert not (tmp_path / "state" / "local" / "traces.db").exists()
 

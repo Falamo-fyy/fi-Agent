@@ -18,7 +18,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import BaseMessage, HumanMessage
@@ -53,6 +53,8 @@ class CompactionRequest:
     level: TranscriptLevel = TranscriptLevel.FULL
     budget_tokens: int | None = None
     capabilities: ProviderCapabilities | None = None
+    #: 轨迹 callback；非空时摘要调用复用同一组回调，并打上压缩标签。
+    callbacks: list[Any] | None = None
 
 
 @runtime_checkable
@@ -92,7 +94,11 @@ class SummaryCompactor:
         """
         payload: list[BaseMessage] = [*request.messages, HumanMessage(content=request.prompt)]
         try:
-            response = request.model.invoke(payload)
+            config = None
+            if request.callbacks:
+                # 压缩摘要调用复用同一组 Trace callback，标记为 compaction 以便单独归类。
+                config = {"callbacks": request.callbacks, "tags": ["trace_compaction"]}
+            response = request.model.invoke(payload, config=config)
         except Exception as exc:  # noqa: BLE001 - 统一归类后再抛，便于调用方分类处置
             if is_context_overflow(exc):
                 raise RequestTooLong(f"压缩请求超过模型窗口：{type(exc).__name__}") from exc

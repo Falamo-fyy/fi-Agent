@@ -397,6 +397,28 @@ class BaseAppSettings(BaseSettings):
             "模型凭据的加密主密钥。留空时退回本地密钥文件；只从环境变量读取"
         ),
     )
+
+    # ------------------------------------------------------------------ Trace
+    trace_enabled: bool = Field(
+        default=True,
+        description=(
+            "全链路轨迹采集总开关。单用户本地部署默认开启；关闭后轨迹页只展示"
+            "已有记录，不再产生新轨迹"
+        ),
+    )
+    trace_part_max_bytes: int = Field(
+        default=262_144,
+        ge=1024,
+        le=4_194_304,
+        description="单个 trace part 的 UTF-8 字节上限；超限截断并保留原始大小与 sha256",
+    )
+    trace_queue_size: int = Field(
+        default=10_000,
+        ge=100,
+        le=1_000_000,
+        description="Trace 有界队列长度；队列满时丢弃 trace 并把该轮标记为 incomplete",
+    )
+
     agent_session_retention_days: int = Field(
         default=3,
         ge=0,

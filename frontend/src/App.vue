@@ -11,15 +11,17 @@ import {
   RobotOutlined,
 } from '@ant-design/icons-vue'
 import { h } from 'vue'
-import { Alert, Button, Dropdown, Menu } from 'ant-design-vue'
+import { Alert, Button, Dropdown, Menu, Segmented } from 'ant-design-vue'
 import { api } from './api'
+import { buildDisplayRows } from './displayRows'
 import { useSessions } from './composables/useSessions'
 import { useChat } from './composables/useChat'
 import { useWorkspaceWidth } from './composables/useWorkspaceWidth'
 import ChatMessage from './components/chat/ChatMessage.vue'
+import TrajectoryView from './components/chat/TrajectoryView.vue'
 import ModelSettings from './components/settings/ModelSettings.vue'
 import WorkspaceDrawer from './components/workspace/WorkspaceDrawer.vue'
-import type { ChatItem, ModelFormat, ModelOption, QuestionAnswerPayload, SkillInfo } from './types'
+import type { ModelFormat, ModelOption, QuestionAnswerPayload, SkillInfo } from './types'
 
 const { sessions, activeId, ready, refresh, select, create, remove } = useSessions()
 const { items, busy, errorText, send, decide, answer, load, stop } = useChat(
@@ -30,6 +32,9 @@ const { items, busy, errorText, send, decide, answer, load, stop } = useChat(
 const input = ref('')
 const health = ref<{ ok: boolean; model: string }>({ ok: false, model: '' })
 const connecting = ref(true)
+
+/** 主区视图：对话 / 轨迹（轨迹为只读事件账本，轮询跟随运行中的一轮）。 */
+const viewMode = ref<'chat' | 'trajectory'>('chat')
 
 /** 右侧工作区抽屉：默认关闭；宽度可拖动并记忆；一轮对话结束后递增 token 重新拉树。 */
 const drawerOpen = ref(false)
@@ -256,18 +261,20 @@ const conversationMenu = (conversation: { key: string }) => ({
   },
 })
 
-/** Bubble.List 的数据源：只放布局信息，内容统一走 #content 插槽按 ChatItem 渲染。 */
+/** Bubble.List 的数据源：按展示行合并思维链与插在链上的审批 / 提问 / Skill 卡。 */
+const displayRows = computed(() => buildDisplayRows(items.value))
 const bubbleItems = computed(() =>
-  items.value.map((item) => ({
-    key: item.id,
+  displayRows.value.map((row) => ({
+    key: row.item.id,
     // 注意：'system' 在 Bubble.List 里是特殊角色（渲染 System 组件、不支持 content 插槽），
     // 思维链 / 审批 / 错误卡片必须用普通角色，否则内容会被吞掉。
-    role: item.kind === 'user' ? 'user' : item.kind === 'assistant' ? 'assistant' : 'tool',
-    content: item.kind === 'user' ? (item.content ?? '') : '',
+    role:
+      row.item.kind === 'user' ? 'user' : row.item.kind === 'assistant' ? 'assistant' : 'tool',
+    content: row.item.kind === 'user' ? (row.item.content ?? '') : '',
   })),
 )
 
-const itemMap = computed(() => new Map(items.value.map((item) => [item.id, item])))
+const rowMap = computed(() => new Map(displayRows.value.map((row) => [row.item.id, row])))
 
 const roles = {
   user: { placement: 'end' },
@@ -278,9 +285,9 @@ const roles = {
     variant: 'borderless',
     // 注意：content 参数是 #content 插槽渲染出的 VNode（被 BubbleList 当作
     // content prop 传入），不能直接复制它；用 info.key（= ChatItem id）
-    // 从 itemMap 取回消息原文。
+    // 从 rowMap 取回消息原文。
     footer: (_content: unknown, info: { key?: string | number }) => {
-      const source = itemMap.value.get(String(info.key))
+      const source = rowMap.value.get(String(info.key))?.item
       return h(Actions, {
         items: [{ key: 'copy', actionRender: h(Actions.Copy, { text: source?.content ?? '' }) }],
       })
@@ -289,8 +296,8 @@ const roles = {
   tool: { placement: 'start', variant: 'borderless' },
 } as const
 
-function sourceOf(item: { key?: string | number }): ChatItem | undefined {
-  return itemMap.value.get(String(item.key))
+function rowOf(item: { key?: string | number }) {
+  return rowMap.value.get(String(item.key))
 }
 
 async function boot() {
@@ -474,19 +481,37 @@ onBeforeUnmount(() => {
 
       <!-- 右侧：对话区 + Sender（布局对齐官方 ultramodern 样板） -->
       <main class="main">
-        <Button
-          v-if="sidebarCollapsed"
-          type="text"
-          class="sidebar-expand"
-          title="展开侧栏"
-          @click="toggleSidebar"
-        >
-          <MenuUnfoldOutlined />
-        </Button>
-        <Button type="text" class="workspace-trigger" title="打开工作区" @click="drawerOpen = true">
-          <FolderOpenOutlined />
-          <span>工作区</span>
-        </Button>
+        <!-- 二级顶栏：Chat / 轨迹切换与工作区入口是真实布局行，
+             正文滚动区从顶栏下边缘开始，滚出的内容由滚动容器自身裁切。 -->
+        <header class="main-topbar">
+          <Button
+            v-if="sidebarCollapsed"
+            type="text"
+            class="sidebar-expand"
+            title="展开侧栏"
+            @click="toggleSidebar"
+          >
+            <MenuUnfoldOutlined />
+          </Button>
+          <Segmented
+            v-model:value="viewMode"
+            :options="[
+              { label: 'Chat', value: 'chat' },
+              { label: '轨迹', value: 'trajectory' },
+            ]"
+          />
+          <Button
+            v-if="viewMode === 'chat'"
+            type="text"
+            class="workspace-trigger"
+            title="打开工作区"
+            @click="drawerOpen = true"
+          >
+            <FolderOpenOutlined />
+            <span>工作区</span>
+          </Button>
+        </header>
+        <template v-if="viewMode === 'chat'">
         <section ref="chatScroll" class="chat-scroll" @scroll="onChatScroll">
           <div
             ref="chatInner"
@@ -501,8 +526,9 @@ onBeforeUnmount(() => {
             <Bubble.List v-else :items="bubbleItems" :roles="roles" :auto-scroll="true">
               <template #content="{ item }">
                 <ChatMessage
-                  v-if="sourceOf(item)"
-                  :item="sourceOf(item)!"
+                  v-if="rowOf(item)"
+                  :item="rowOf(item)!.item"
+                  :cards="rowOf(item)!.cards"
                   :disabled="busy"
                   @decide="onDecide"
                   @answer="onAnswer"
@@ -586,6 +612,13 @@ onBeforeUnmount(() => {
             </Sender>
           </div>
         </footer>
+        </template>
+        <TrajectoryView
+          v-else
+          class="trajectory-wrap"
+          :thread-id="activeId || ''"
+          :busy="busy"
+        />
       </main>
     </div>
 

@@ -179,6 +179,7 @@ class CompactionService:
         summary_model_id: str = "",
         pending: list[BaseMessage] | None = None,
         trigger: str = "auto",
+        callbacks: list[Any] | None = None,
     ) -> CompactionOutcome:
         """按阈值判定后决定是否压缩（``auto`` 路径）。
 
@@ -190,6 +191,7 @@ class CompactionService:
             summary_model_id: 压缩专用模型标识。
             pending: 尚未写入 checkpoint 的本轮用户消息（计入阈值估算）。
             trigger: ``auto`` / ``manual`` / ``overflow``。
+            callbacks: 轨迹 callback；压缩摘要请求同样纳入轨迹。
 
         Returns:
             :class:`CompactionOutcome`；不会抛异常。
@@ -202,6 +204,7 @@ class CompactionService:
             summary_model_id=summary_model_id,
             pending=pending,
             trigger=trigger,
+            callbacks=callbacks,
         )
 
     def compact(
@@ -213,6 +216,7 @@ class CompactionService:
         summary_model: BaseChatModel | None = None,
         summary_model_id: str = "",
         trigger: str = "manual",
+        callbacks: list[Any] | None = None,
     ) -> CompactionOutcome:
         """无条件尝试压缩（跳过阈值判定，仍受挂起态与"无可压缩内容"约束）。"""
         return self._run(
@@ -223,6 +227,7 @@ class CompactionService:
             summary_model_id=summary_model_id,
             pending=None,
             trigger=trigger,
+            callbacks=callbacks,
         )
 
     # ------------------------------------------------------------------ 主流程
@@ -236,6 +241,7 @@ class CompactionService:
         summary_model_id: str,
         pending: list[BaseMessage] | None,
         trigger: str,
+        callbacks: list[Any] | None = None,
     ) -> CompactionOutcome:
         """判定 → 摘要 → 校验 → 注入，任一环节失败都收敛为 outcome。"""
         try:
@@ -300,6 +306,7 @@ class CompactionService:
                 capabilities=capabilities,
                 incremental=incremental,
                 ceiling=decision.ceiling,
+                callbacks=callbacks,
             )
         except CompactionError as exc:
             attempts = int(getattr(exc, "attempts", 0))
@@ -372,6 +379,7 @@ class CompactionService:
         capabilities: ProviderCapabilities,
         incremental: bool,
         ceiling: int | None,
+        callbacks: list[Any] | None = None,
     ) -> tuple[str, TranscriptLevel, int]:
         """按缩比阶梯请求摘要，返回 ``(正文, 级别, 调用次数)``。
 
@@ -388,7 +396,14 @@ class CompactionService:
             attempts += 1
             try:
                 text, retried = self._request_with_template_retry(
-                    payload, prompt, model, capabilities, level, plan, incremental
+                    payload,
+                    prompt,
+                    model,
+                    capabilities,
+                    level,
+                    plan,
+                    incremental,
+                    callbacks,
                 )
                 if retried:
                     attempts += 1
@@ -419,6 +434,7 @@ class CompactionService:
         level: TranscriptLevel,
         plan: _AttemptPlan,
         incremental: bool,
+        callbacks: list[Any] | None = None,
     ) -> tuple[str, bool]:
         """发一次摘要请求；模板不合规时追加提醒重试（最多一次）。
 
@@ -429,7 +445,7 @@ class CompactionService:
             ``(正文, 是否发生过重试)``。调用次数由调用方统计——在这里维护计数器
             会随异常丢失累计值（试过：缩比阶梯重试后 attempts 恒为 1）。
         """
-        text = self._invoke(payload, prompt, model, capabilities, level, plan, incremental)
+        text = self._invoke(payload, prompt, model, capabilities, level, plan, incremental, callbacks)
         try:
             return self._template.validate(text), False
         except TemplateViolation:
@@ -437,7 +453,7 @@ class CompactionService:
                 raise
         retry_payload = [*payload, HumanMessage(content=TEMPLATE_RETRY_REMINDER)]
         retried = self._invoke(
-            retry_payload, prompt, model, capabilities, level, plan, incremental
+            retry_payload, prompt, model, capabilities, level, plan, incremental, callbacks
         )
         return self._template.validate(retried), True
 
@@ -450,6 +466,7 @@ class CompactionService:
         level: TranscriptLevel,
         plan: _AttemptPlan,
         incremental: bool,
+        callbacks: list[Any] | None = None,
     ) -> str:
         """调用具体策略（策略负责异常归类）。"""
         return self._compactor.compact(
@@ -461,6 +478,7 @@ class CompactionService:
                 level=level,
                 budget_tokens=plan.budget_tokens,
                 capabilities=capabilities,
+                callbacks=callbacks,
             )
         )
 

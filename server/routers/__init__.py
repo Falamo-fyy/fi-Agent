@@ -11,6 +11,7 @@ from fastapi import APIRouter
 from server.deps import ServerContext
 from server.routers import admin, chat, models, skills
 from server.routers import sessions as sessions_router
+from server.routers import traces as traces_router
 from server.routers import workspace as workspace_router
 
 
@@ -22,5 +23,6 @@ def build_routers(ctx: ServerContext) -> list[APIRouter]:
         skills.build_router(ctx),
         workspace_router.build_router(ctx),
         sessions_router.build_router(ctx),
+        traces_router.build_router(ctx),
         chat.build_router(ctx),
     ]

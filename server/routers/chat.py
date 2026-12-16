@@ -21,7 +21,7 @@ from fiagent.questions import (
     first_interrupt_is_question,
 )
 from fiagent.skills.registry import describe_skills, resolve_command
-from server import isolation, sessions
+from server import isolation, sessions, turn_stats
 from server.compact_events import compact_events as _compact_events
 from server.deps import NOT_FOUND_MESSAGE, ServerContext
 from server.limits import TurnBudget, WorkspaceQuotaExceeded, enforce_turn_budget
@@ -56,12 +56,15 @@ class ChatRequest(BaseModel):
     thread_id: str = Field(min_length=1, description="会话 ID（thread_id，服务端生成）")
     prompt: str = Field(min_length=1, description="用户提问")
     model: str | None = Field(default=None, description="本次使用的模型 id；留空用默认模型")
+    #: 单用户本地部署默认采集轨迹；受全局 ``TRACE_ENABLED`` 总开关约束。
+    trace: bool = Field(default=True, description="是否为这一轮采集全链路轨迹")
 
 
 class ApprovalDecision(BaseModel):
     """审批决策请求体；决策作用于当前挂起的**全部**待审批动作。"""
 
     approved: bool
+    trace: bool = Field(default=True, description="恢复执行是否继续采集轨迹")
 
 
 class QuestionAnswer(BaseModel):
@@ -74,6 +77,7 @@ class QuestionAnswer(BaseModel):
         description="每项含 question_id / selected / custom / skipped",
     )
     skipped: bool = Field(default=False, description="整卡跳过时不再检查必填项")
+    trace: bool = Field(default=True, description="恢复执行是否继续采集轨迹")
 
 
 def build_router(ctx: ServerContext) -> APIRouter:
@@ -105,6 +109,7 @@ def build_router(ctx: ServerContext) -> APIRouter:
         # 并发额度在**发送响应头之前**占用：超限必须是 429，而不是流里的 error。
         ctx.guard.try_acquire(principal)
         run = None
+        trace_run = None
         try:
             # 斜杠命令在协议层展开：清单命令与未知命令都不进入 Agent（不消耗模型调用），
             # 命中 Skill 时把注入指令的文本作为本轮用户消息，并在事件流开头加一条提示。
@@ -159,6 +164,13 @@ def build_router(ctx: ServerContext) -> APIRouter:
             compaction_model, compaction_model_id = (
                 compaction_pair if compaction_pair is not None else (None, "")
             )
+            if body.trace:
+                trace_run = ctx.traces.begin_new(
+                    principal,
+                    body.thread_id,
+                    prompt=body.prompt,
+                    model=runtime_model_id,
+                )
             context, config = ctx.context(
                 body.thread_id,
                 principal,
@@ -167,6 +179,7 @@ def build_router(ctx: ServerContext) -> APIRouter:
                 model_id=runtime_model_id,
                 compaction_model=compaction_model,
                 compaction_model_id=compaction_model_id,
+                trace_run=trace_run,
             )
 
             def _finish() -> None:
@@ -179,13 +192,16 @@ def build_router(ctx: ServerContext) -> APIRouter:
                 # 仍然占用会话互斥（runs），避免与正在跑的一轮并发写 checkpoint。
                 # 事件必须过 sanitize_events：失败信息里的异常文本可能带服务器物理
                 # 路径，自动压缩经 iter_agent_events 有这层保护，旁路事件源要一致。
-                return sse_response(
-                    sanitize_events(
-                        _compact_events(
-                            settings, agent=agent, context=context, config=config
-                        ),
-                        context,
+                compact_stream = sanitize_events(
+                    _compact_events(
+                        settings, agent=agent, context=context, config=config
                     ),
+                    context,
+                )
+                if trace_run is not None:
+                    compact_stream = ctx.traces.wrap(trace_run, compact_stream)
+                return sse_response(
+                    compact_stream,
                     on_finish=_finish,
                     on_disconnect=run.cancellation.cancel,
                 )
@@ -217,14 +233,22 @@ def build_router(ctx: ServerContext) -> APIRouter:
             events = enforce_turn_budget(
                 stream, budget, on_limit=run.cancellation.cancel
             )
+            # 本轮模型 / 输出速度：done 里补模型标识并按消息落会话库，历史恢复可回放
+            events = turn_stats.annotate(
+                events, path=ctx.sessions_path(principal), thread_id=body.thread_id
+            )
+            if trace_run is not None:
+                events = ctx.traces.wrap(trace_run, events)
 
             return sse_response(
                 events,
                 on_finish=_finish,
                 on_disconnect=run.cancellation.cancel,
             )
-        except BaseException:
+        except BaseException as exc:
             # 请求体在发流之前就失败了：立刻归还额度，避免配额泄漏。
+            if trace_run is not None:
+                trace_run.finish("error", error_code=type(exc).__name__, error_message=str(exc))
             if run is not None:
                 ctx.runs.finish(run)
             ctx.guard.release(principal)
@@ -250,7 +274,14 @@ def build_router(ctx: ServerContext) -> APIRouter:
         if not requests:
             raise HTTPException(status_code=409, detail="该会话没有挂起的审批请求")
         inputs = resume_input(len(requests), body.approved)
-        return ctx.resume_stream(thread_id, principal, agent, inputs)
+        return ctx.resume_stream(
+            thread_id,
+            principal,
+            agent,
+            inputs,
+            trace=body.trace,
+            resume_label="审批通过" if body.approved else "审批拒绝",
+        )
 
     @router.post("/api/sessions/{thread_id}/answer")
     async def answer(
@@ -277,7 +308,14 @@ def build_router(ctx: ServerContext) -> APIRouter:
             inputs = answer_input(questions, body.model_dump())
         except QuestionValidationError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        return ctx.resume_stream(thread_id, principal, agent, inputs)
+        return ctx.resume_stream(
+            thread_id,
+            principal,
+            agent,
+            inputs,
+            trace=body.trace,
+            resume_label="提问已作答",
+        )
 
     # ------------------------------------------------------------------ 中断与后台命令
     @router.post("/api/sessions/{thread_id}/stop")

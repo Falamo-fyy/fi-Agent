@@ -31,6 +31,10 @@ Agent 装配复用 ``fiagent.orchestration.factory.build_agent``——Web 服务
 | POST   | ``/api/sessions/{id}/stop``         | 中断当前一轮（模型流 / 工具执行 / 工具子进程） |
 | GET    | ``/api/sessions/{id}/processes``    | 该会话仍在运行的后台命令 |
 | POST   | ``/api/sessions/{id}/processes/{pid}/stop`` | 主动结束后台命令 |
+| GET    | ``/api/sessions/{id}/trace``        | 会话轨迹：轮次 + 记录（分页 / 增量） |
+| GET    | ``/api/sessions/{id}/trace/records/{record_id}`` | 单条轨迹记录与 part 清单 |
+| GET    | ``/api/sessions/{id}/trace/records/{record_id}/parts/{part}`` | 按需加载大 payload |
+| GET    | ``/api/sessions/{id}/trace/search`` | 会话内轨迹全文检索 |
 
 **身份来源**：本框架默认是单用户本地部署，:class:`server.local_principal.LocalPrincipalMiddleware`
 把 ``settings.local_principal`` 写入请求状态；路由层只从那里取 principal，
@@ -54,6 +58,7 @@ from fastapi.responses import JSONResponse
 
 from fiagent.config import Settings, get_settings, validate_settings
 from fiagent.mcp import start_mcp_runtime
+from fiagent.tracing.run import TraceService
 from server import crypto, isolation, selfcheck, skill_admin
 from server.deps import ServerContext
 from server.isolation import CheckpointerPool
@@ -138,9 +143,17 @@ def create_app(
     ):
         pool.shared()
 
+    traces = TraceService(
+        enabled=settings.trace_enabled,
+        max_part_bytes=settings.trace_part_max_bytes,
+        queue_size=settings.trace_queue_size,
+        space_for=_user_space,
+    )
+
     def _shutdown() -> None:
-        """释放 MCP 子进程、池内检查点连接，以及外部注入的共享 saver。"""
+        """释放 MCP 子进程、池内检查点连接、轨迹 writer 与外部注入的共享 saver。"""
         mcp_runtime.close()
+        traces.shutdown()
         pool.close()
         # 测试与启动脚本注入的 saver 不在 CheckpointerPool 缓存里，单独关闭。
         if checkpointer is not None:
@@ -223,6 +236,7 @@ def create_app(
         notices=background_notices,
         user_space_for=_user_space,
         checkpointer_for=_checkpointer_of,
+        traces=traces,
     )
     for router in build_routers(ctx):
         app.include_router(router)

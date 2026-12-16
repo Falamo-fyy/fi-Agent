@@ -157,6 +157,89 @@ def test_remove_session_cascades_model_mapping(tmp_path: Path) -> None:
     assert sessions.get_session_model(registry, "t1") is None
 
 
+def test_turn_stats_roundtrip_and_cascade(tmp_path: Path) -> None:
+    """每轮模型 / 输出速度按消息 id 存取，随会话删除；没有消息 id 的记录不落库。"""
+    registry = tmp_path / "sessions.json"
+    sessions.create_session(registry, thread_id="t1")
+
+    sessions.save_turn_stats(
+        registry,
+        "t1",
+        {
+            "message_id": "m1",
+            "model": "deepseek-chat",
+            "output_tokens": 812,
+            "estimated": False,
+            "first_token_ms": 640,
+            "generation_ms": 21000,
+            "tokens_per_second": 38.7,
+        },
+    )
+    # 没有消息锚点的记录无法在历史里对号入座，直接丢弃
+    sessions.save_turn_stats(registry, "t1", {"message_id": "", "model": "x"})
+
+    stats = sessions.turn_stats_by_message(registry, "t1")
+    assert list(stats) == ["m1"]
+    assert stats["m1"]["output_tokens"] == 812
+    assert stats["m1"]["estimated"] is False
+    assert stats["m1"]["tokens_per_second"] == 38.7
+
+    # 重复写入同一消息是覆盖（重跑一轮不会留下两行）
+    sessions.save_turn_stats(
+        registry,
+        "t1",
+        {
+            "message_id": "m1",
+            "model": "deepseek-chat",
+            "output_tokens": 100,
+            "estimated": True,
+            "first_token_ms": 10,
+            "generation_ms": 1000,
+            "tokens_per_second": 100.0,
+        },
+    )
+    assert sessions.turn_stats_by_message(registry, "t1")["m1"]["output_tokens"] == 100
+
+    assert sessions.remove_session(registry, "t1") is True
+    assert sessions.turn_stats_by_message(registry, "t1") == {}
+
+
+def test_turn_stats_annotate_and_history_attach(tmp_path: Path) -> None:
+    """``done`` 的统计缺模型标识时按会话补齐；落库后历史按消息 id 回填到同一气泡。"""
+    from langchain_core.messages import AIMessage, HumanMessage
+
+    from server import turn_stats
+    from server.serialization import serialize_messages
+
+    registry = tmp_path / "sessions.json"
+    sessions.create_session(registry, thread_id="t1")
+    sessions.set_session_model(registry, "t1", "custom:abc", "local")
+
+    events = list(
+        turn_stats.annotate(
+            iter(
+                [
+                    {
+                        "type": "done",
+                        "content": "答",
+                        "stats": {"message_id": "m1", "output_tokens": 7},
+                    }
+                ]
+            ),
+            path=registry,
+            thread_id="t1",
+        )
+    )
+    assert events[0]["stats"]["model"] == "custom:abc"
+
+    serialized = serialize_messages(
+        [HumanMessage(content="问", id="u1"), AIMessage(content="答", id="m1")],
+        stats_by_message=turn_stats.stats_by_message(registry, "t1"),
+    )
+    assert serialized[1]["stats"]["output_tokens"] == 7
+    assert "stats" not in serialized[0]
+
+
 def test_remove_session_model_directly(tmp_path: Path) -> None:
     """单独删除映射的入口（ModelRegistry.forget 使用）。"""
     registry = tmp_path / "sessions.json"

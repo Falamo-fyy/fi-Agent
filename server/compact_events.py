@@ -40,6 +40,7 @@ def compact_events(
         summary_model=context.compaction_model,
         summary_model_id=context.compaction_model_id,
         trigger="manual",
+        callbacks=getattr(context, "trace_callbacks", None),
     )
     yield outcome.event()
     if outcome.compacted:

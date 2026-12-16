@@ -214,9 +214,16 @@ export function useChat(getThreadId: () => string, onActivity: () => void) {
         const ai = [...items.value].reverse().find((item) => item.kind === 'assistant' && item.streaming)
         if (ai) {
           if (event.content) ai.content = event.content
+          if (event.stats) ai.stats = event.stats
           ai.streaming = false
         } else if (event.content) {
-          items.value.push({ id: uid('ai'), kind: 'assistant', content: event.content, streaming: false })
+          items.value.push({
+            id: uid('ai'),
+            kind: 'assistant',
+            content: event.content,
+            streaming: false,
+            stats: event.stats,
+          })
         }
         closeAssistant()
         // 本轮没有完整正文（被输出上限截断 / 模型返回空）：显式说明，不能拿历史文本顶替
@@ -257,8 +264,7 @@ export function useChat(getThreadId: () => string, onActivity: () => void) {
           },
         })
         break
-      }
-      case 'skill_list': {
+      }      case 'skill_list': {
         closeThought()
         closeAssistant()
         items.value.push({ id: uid('skill'), kind: 'skill', skills: event.skills })
@@ -428,7 +434,13 @@ export function useChat(getThreadId: () => string, onActivity: () => void) {
         }
         // 最终回答（没有工具调用）→ 助手气泡，链到此断开
         if (!calls.length && message.content.trim()) {
-          next.push({ id: uid('ai'), kind: 'assistant', content: message.content, streaming: false })
+          next.push({
+            id: uid('ai'),
+            kind: 'assistant',
+            content: message.content,
+            streaming: false,
+            stats: message.stats,
+          })
           chain = null
         }
       } else if (message.role === 'tool') {

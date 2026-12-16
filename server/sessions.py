@@ -47,6 +47,18 @@ CREATE TABLE IF NOT EXISTS session_model (
     model_id   TEXT NOT NULL,
     principal  TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS turn_stats (
+    thread_id         TEXT    NOT NULL,
+    message_id        TEXT    NOT NULL,
+    created_at        REAL    NOT NULL,
+    model             TEXT    NOT NULL,
+    output_tokens     INTEGER NOT NULL,
+    estimated         INTEGER NOT NULL,
+    first_token_ms    INTEGER NOT NULL,
+    generation_ms     INTEGER NOT NULL,
+    tokens_per_second REAL    NOT NULL,
+    PRIMARY KEY (thread_id, message_id)
+);
 """
 
 
@@ -319,6 +331,7 @@ def remove_session(path: Path, thread_id: str) -> bool:
         try:
             cursor = conn.execute("DELETE FROM session WHERE thread_id = ?", (thread_id,))
             conn.execute("DELETE FROM session_model WHERE thread_id = ?", (thread_id,))
+            conn.execute("DELETE FROM turn_stats WHERE thread_id = ?", (thread_id,))
             conn.execute("COMMIT")
         except Exception:
             conn.execute("ROLLBACK")
@@ -408,6 +421,9 @@ def prune_to_limit(path: Path, limit: int, *, preserve: set[str] | None = None) 
                 conn.execute(
                     f"DELETE FROM session_model WHERE thread_id IN ({marks})", victims
                 )
+                conn.execute(
+                    f"DELETE FROM turn_stats WHERE thread_id IN ({marks})", victims
+                )
             conn.execute("COMMIT")
         except Exception:
             conn.execute("ROLLBACK")
@@ -424,3 +440,58 @@ def expired_thread_ids(path: Path, cutoff: float) -> list[str]:
             (cutoff,),
         ).fetchall()
     return [str(row["thread_id"]) for row in rows]
+
+
+def save_turn_stats(path: Path, thread_id: str, stats: dict[str, Any]) -> None:
+    """写入一轮的模型与输出性能（按消息 id 唯一，重复写入覆盖）。
+
+    ``message_id`` 为空时直接跳过：没有稳定的消息锚点就无法在历史恢复时对号入座，
+    存下来只会是一条永远匹配不到的记录。
+    """
+    message_id = str(stats.get("message_id") or "")
+    if not message_id:
+        return
+    with _open(path) as conn:
+        conn.execute(
+            "INSERT INTO turn_stats(thread_id,message_id,created_at,model,output_tokens,"
+            "estimated,first_token_ms,generation_ms,tokens_per_second) "
+            "VALUES(?,?,?,?,?,?,?,?,?) "
+            "ON CONFLICT(thread_id,message_id) DO UPDATE SET "
+            "model = excluded.model, output_tokens = excluded.output_tokens, "
+            "estimated = excluded.estimated, first_token_ms = excluded.first_token_ms, "
+            "generation_ms = excluded.generation_ms, "
+            "tokens_per_second = excluded.tokens_per_second",
+            (
+                thread_id,
+                message_id,
+                _now(),
+                str(stats.get("model") or ""),
+                int(stats.get("output_tokens") or 0),
+                1 if stats.get("estimated") else 0,
+                int(stats.get("first_token_ms") or 0),
+                int(stats.get("generation_ms") or 0),
+                float(stats.get("tokens_per_second") or 0.0),
+            ),
+        )
+
+
+def turn_stats_by_message(path: Path, thread_id: str) -> dict[str, dict[str, Any]]:
+    """该会话每轮输出性能，按消息 id 索引（历史恢复时回填到对应气泡）。"""
+    with _open(path) as conn:
+        rows = conn.execute(
+            "SELECT message_id, model, output_tokens, estimated, first_token_ms, "
+            "generation_ms, tokens_per_second FROM turn_stats WHERE thread_id = ?",
+            (thread_id,),
+        ).fetchall()
+    return {
+        str(row["message_id"]): {
+            "message_id": str(row["message_id"]),
+            "model": str(row["model"]),
+            "output_tokens": int(row["output_tokens"]),
+            "estimated": bool(row["estimated"]),
+            "first_token_ms": int(row["first_token_ms"]),
+            "generation_ms": int(row["generation_ms"]),
+            "tokens_per_second": float(row["tokens_per_second"]),
+        }
+        for row in rows
+    }

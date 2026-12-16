@@ -21,7 +21,8 @@ from fiagent.session.cancellation import TurnCancellation
 from fiagent.config import Settings
 from fiagent.processes import registry as background_registry
 from fiagent.orchestration.runtime import RuntimeContext
-from server import isolation, sessions
+from fiagent.tracing.run import TraceRun, TraceService
+from server import isolation, sessions, turn_stats
 from server.compact_events import delete_thread_checkpoints
 from server.limits import ConcurrencyGuard, TurnBudget, enforce_turn_budget
 from server.model_profiles import (
@@ -58,6 +59,7 @@ class ServerContext:
     notices: ThreadNotices
     user_space_for: Callable[[str], isolation.UserSpace]
     checkpointer_for: Callable[[str], Any]
+    traces: TraceService
 
     # ------------------------------------------------------------------ 身份与空间
     def principal(self, request: Request) -> str:
@@ -101,6 +103,7 @@ class ServerContext:
         model_id: str = "",
         compaction_model: Any = None,
         compaction_model_id: str = "",
+        trace_run: TraceRun | None = None,
     ) -> tuple[RuntimeContext, dict[str, Any]]:
         """构造本次运行的上下文：**工作区与中断信号在这里注入**，不读全局默认值。
 
@@ -118,8 +121,12 @@ class ServerContext:
             model_id=model_id,
             compaction_model=compaction_model,
             compaction_model_id=compaction_model_id,
+            trace_callbacks=[trace_run.callback] if trace_run is not None else None,
         )
-        return context, {"configurable": context.configurable()}
+        config: dict[str, Any] = {"configurable": context.configurable()}
+        if trace_run is not None:
+            config["callbacks"] = [trace_run.callback]
+        return context, config
 
     def flush_background_notices(
         self, agent: Any, config: dict[str, Any], thread_id: str
@@ -145,6 +152,9 @@ class ServerContext:
         principal: str,
         agent: Any,
         inputs: Any,
+        *,
+        trace: bool = False,
+        resume_label: str = "恢复执行",
     ) -> StreamingResponse:
         """审批 / 提问恢复的公共一轮：并发额度、会话互斥、预算与 SSE 生命周期。
 
@@ -153,6 +163,7 @@ class ServerContext:
         """
         self.guard.try_acquire(principal)
         run = None
+        trace_run = None
         try:
             try:
                 run = self.runs.begin(thread_id)
@@ -162,10 +173,14 @@ class ServerContext:
                     detail="上一轮仍在停止中，请稍后再试",
                 ) from exc
 
+            trace_run = (
+                self.traces.resume(principal, thread_id, label=resume_label) if trace else None
+            )
             context, config = self.context(
                 thread_id,
                 principal,
                 run.cancellation,
+                trace_run=trace_run,
             )
             budget = TurnBudget(
                 timeout_seconds=self.settings.agent_turn_timeout_seconds,
@@ -177,6 +192,12 @@ class ServerContext:
                 budget,
                 on_limit=run.cancellation.cancel,
             )
+            # 恢复的一轮同样要落模型 / 输出速度：模型标识按会话记住的值补齐
+            events = turn_stats.annotate(
+                events, path=self.sessions_path(principal), thread_id=thread_id
+            )
+            if trace_run is not None:
+                events = self.traces.wrap(trace_run, events)
 
             def _finish() -> None:
                 """流结束（正常 / 断开）时归还额度并注销本轮。"""
@@ -188,7 +209,16 @@ class ServerContext:
                 on_finish=_finish,
                 on_disconnect=run.cancellation.cancel,
             )
-        except BaseException:
+        except BaseException as exc:
+            if trace_run is not None:
+                try:
+                    trace_run.finish(
+                        "error",
+                        error_code=type(exc).__name__,
+                        error_message=str(exc),
+                    )
+                except Exception:  # noqa: BLE001 - trace 失败不能影响配额归还
+                    log.warning("trace 异常收口失败", exc_info=True)
             if run is not None:
                 self.runs.finish(run)
             self.guard.release(principal)
@@ -204,6 +234,7 @@ class ServerContext:
         """
         # 会话删了就不该再有它启动的后台命令在跑（日志文件随工作区保留）。
         background_registry.stop_thread(thread_id)
+        self.traces.delete_thread(principal, thread_id)
         saver = self.checkpointer_for(principal)
         if saver is not None:
             try:

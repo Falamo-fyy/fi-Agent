@@ -18,7 +18,7 @@ Agent 层保持**纯同步**语义（与 CLI 的 ``invoke`` 完全一致），�
 | ``question_required``| ``{requests: [{tool_call_id, purpose, questions}]}`` | 缺少参数 / 存在歧义，等待用户作答 |
 | ``skill``            | ``{name, description, arguments}``           | 本轮通过 ``/name`` 显式加载了 Skill |
 | ``compaction``       | ``{status, ...}``                            | 上下文已压缩 / 压缩失败 |
-| ``done``             | ``{content}``                                | 本次运行结束，附完整回答 |
+| ``done``             | ``{content, stats}``                         | 本次运行结束，附完整回答与本轮模型 / 输出速度（``stats`` 见 :func:`_stats_of`） |
 | ``aborted``          | ``{message}``                                | 本轮被用户中断（不是错误） |
 | ``error``            | ``{message}``                                | 运行失败（流随后关闭） |
 
@@ -45,6 +45,8 @@ from __future__ import annotations
 
 import json
 import logging
+import math
+import time
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -300,6 +302,7 @@ def _compaction_before_turn(
         summary_model_id=str(getattr(context, "compaction_model_id", "") or ""),
         pending=_pending_messages(messages_input),
         trigger="auto",
+        callbacks=getattr(context, "trace_callbacks", None),
     )
     if outcome.compacted or outcome.status == "failed":
         yield outcome.event()
@@ -318,6 +321,7 @@ def _compaction_rescue(agent: Any, context: Any, config: dict[str, Any]) -> Any:
         summary_model=getattr(context, "compaction_model", None),
         summary_model_id=str(getattr(context, "compaction_model_id", "") or ""),
         trigger="overflow",
+        callbacks=getattr(context, "trace_callbacks", None),
     )
 
 
@@ -345,12 +349,78 @@ class _SegmentState:
         self.index_map = {}
 
 
+@dataclass
+class _OutputStats:
+    """本轮输出性能的计时与计数（随 ``done`` 下发，并按消息落会话库）。
+
+    生成速度只累计**连续增量段**：工具执行期间模型没有在产出 token，那段时间
+    计入速度会把"工具跑了 30 秒"算成"模型很慢"。每段从第一个增量算到最后一个
+    增量，段之间由 ``ToolMessage``（模型调用结束）切开。
+    """
+
+    #: 本轮起点（首个事件之前），用于算首字延迟
+    started_at: float = field(default_factory=time.monotonic)
+    #: 首个正文 / 思考增量的时间；整轮没有输出时保持 ``None``
+    first_output_at: float | None = None
+    #: 当前连续增量段里最后一个增量的时间
+    last_output_at: float = 0.0
+    #: 当前连续增量段的起点；``None`` 表示当前没有正在累积的段
+    segment_started_at: float | None = None
+    #: 已收尾各段的生成时长之和（秒）
+    generation_seconds: float = 0.0
+    #: 本轮产出的字符数（正文 + 思考），厂商不回 usage 时按它折算 token
+    chars: int = 0
+    #: step → 该次模型调用上报的 output_tokens（流式块里是累计值，取最大值）
+    usage_tokens: dict[int, int] = field(default_factory=dict)
+
+    def mark_output(self, text: str) -> None:
+        """记入一段增量文本。"""
+        if not text:
+            return
+        now = time.monotonic()
+        if self.first_output_at is None:
+            self.first_output_at = now
+        if self.segment_started_at is None:
+            self.segment_started_at = now
+        self.last_output_at = now
+        self.chars += len(text)
+
+    def absorb_usage(self, message: Any, step_index: int) -> None:
+        """收集厂商回填的 ``output_tokens``（多数供应商只在最后一块给）。"""
+        usage = getattr(message, "usage_metadata", None)
+        if not isinstance(usage, dict):
+            return
+        tokens = usage.get("output_tokens")
+        if isinstance(tokens, int) and tokens > 0:
+            self.usage_tokens[step_index] = max(self.usage_tokens.get(step_index, 0), tokens)
+
+    def close_segment(self) -> None:
+        """结束当前增量段，把这一段的真实生成时长累加进总时长。"""
+        if self.segment_started_at is None:
+            return
+        self.generation_seconds += max(self.last_output_at - self.segment_started_at, 0.0)
+        self.segment_started_at = None
+
+    def tokens(self, chars_per_token: float) -> tuple[int, bool]:
+        """``(输出 token 数, 是否估算)``：有 usage 用实测值，否则按字符数折算。
+
+        折算向上取整：几个字的短回答也要显示成 1 token，而不是 0（0 会被前端
+        当成"本轮没有输出"，整行信息都不显示）。
+        """
+        if self.usage_tokens:
+            return sum(self.usage_tokens.values()), False
+        if self.chars <= 0:
+            return 0, True
+        return math.ceil(self.chars / max(chars_per_token, 0.1)), True
+
+
 def _stream_segment(
     agent: Any,
     context: Any,
     config: dict[str, Any],
     messages_input: Any,
     segment: _SegmentState,
+    stats: _OutputStats,
 ) -> Iterator[dict[str, Any]]:
     """跑一段 ``fiagent.stream`` 并把 chunk 翻译成事件，结束时补齐未发出的工具调用。
 
@@ -375,18 +445,24 @@ def _stream_segment(
                     segment.step_index += 1
                     segment.step_open = True
                     yield {"type": "step", "id": f"step-{segment.step_index}"}
+                # usage 可能只出现在不带正文的收尾块里，必须在判空之前收
+                stats.absorb_usage(message, segment.step_index)
                 reasoning = reasoning_of(message)
                 if reasoning:
+                    stats.mark_output(reasoning)
                     yield {"type": "reasoning", "content": reasoning}
                 yield from _drain_tool_calls(
                     message, segment.pending_calls, segment.index_map
                 )
                 text = text_of(message)
                 if text:
+                    stats.mark_output(text)
                     yield {"type": "token", "content": text}
             elif isinstance(message, ToolMessage):
                 # 工具执行完毕：关闭当前模型调用，下一次增量必属新一轮
                 segment.step_open = False
+                # 工具执行期间模型不在生成，这段空档不计入输出速度
+                stats.close_segment()
                 # 工具即将执行：把尚未发出的 tool_call 兜底补齐（零参数工具 / 参数形态异常）
                 yield from _flush_pending_tool_calls(segment.pending_calls)
                 yield {
@@ -397,6 +473,8 @@ def _stream_segment(
                     "is_error": getattr(message, "status", "success") == "error",
                 }
     finally:
+        # 本段的最后一批增量到此为止：先收掉仍在累积的生成时长，再关图的事件流。
+        stats.close_segment()
         # 取消/异常时主动关闭图的事件流：否则生成器要等 GC 才收尾，
         # 期间 checkpoint 可能停在"模型已调、工具未落"的中间态。
         # 关闭本身失败不能掩盖主流程的结果（异常已在上面分派为事件）。
@@ -420,12 +498,13 @@ def _stream_once(
     审批 / 提问挂起时下发对应事件并结束本轮流，由独立端点恢复执行。
     """
     segment = _SegmentState()
+    stats = _OutputStats()
     cancellation = _cancellation_of(context)
     # 本轮流式开始前的消息条数：``done`` 只允许回看这之后的消息。模型被输出上限
     # 截断时本轮可能只有思考块、没有正文，若不按轮截断就会取到上一轮的回答。
     turn_start = _message_count(agent, config)
     while True:
-        yield from _stream_segment(agent, context, config, messages_input, segment)
+        yield from _stream_segment(agent, context, config, messages_input, segment, stats)
 
         if cancellation is not None and cancellation.cancelled:
             # 工具节点已把结果写进 checkpoint，这里只结束本轮，不再发起下一次模型调用。
@@ -446,6 +525,7 @@ def _stream_once(
                 "content": _final_text(state, turn_start),
                 **_recovery_of(state),
                 **_truncation_of(state, turn_start),
+                **_stats_of(stats, state, turn_start, context),
             }
             return
 
@@ -773,6 +853,14 @@ def _turn_messages(state: Any, since: int) -> list[Any]:
     return list(messages[since:])
 
 
+def _final_ai_message(state: Any, since: int = 0) -> Any | None:
+    """取**本轮**最后一条有正文的 AI 消息（没有则 ``None``）。"""
+    for message in reversed(_turn_messages(state, since)):
+        if isinstance(message, AIMessage) and text_of(message).strip():
+            return message
+    return None
+
+
 def _final_text(state: Any, since: int = 0) -> str:
     """取**本轮**最后一条有正文的 AI 消息作为完整回答。
 
@@ -781,10 +869,62 @@ def _final_text(state: Any, since: int = 0) -> str:
     倒序会跨过用户消息取到**上一轮**的回答，前端在 ``done`` 无正文时会新建气泡
     填入这段旧文本，表现成"把上一轮回复又发了一遍"。
     """
-    for message in reversed(_turn_messages(state, since)):
-        if isinstance(message, AIMessage) and text_of(message).strip():
-            return text_of(message)
-    return ""
+    message = _final_ai_message(state, since)
+    return text_of(message) if message is not None else ""
+
+
+def _model_label(message: Any, context: Any) -> str:
+    """本轮使用的模型展示名。
+
+    优先用厂商回填在消息元数据里的模型名（例如 ``deepseek-chat``）：自定义模型的
+    内部标识（``custom:xxx``）对用户没有意义。拿不到时回退到本次运行的模型标识，
+    审批 / 提问恢复链路没有解析过模型，由 Web 层按会话记住的模型补齐。
+    """
+    metadata = getattr(message, "response_metadata", None) if message is not None else None
+    if isinstance(metadata, dict):
+        for key in ("model_name", "model_id", "model"):
+            value = str(metadata.get(key) or "").strip()
+            if value:
+                return value
+    return str(getattr(context, "model_id", "") or "")
+
+
+def _stats_of(
+    stats: _OutputStats, state: Any, since: int, context: Any
+) -> dict[str, Any]:
+    """本轮输出性能：随 ``done`` 下发，并由 Web 层按消息落会话库。
+
+    ``output_tokens`` 在有 ``usage_metadata`` 时是实测值（``estimated=false``），
+    否则按字符数折算（``estimated=true``）。速度只算生成时段，不含工具执行与
+    排队等待，因此与"用户感知的秒级吞吐"可能有差异。
+    """
+    message = _final_ai_message(state, since)
+    settings = getattr(context, "settings", None)
+    chars_per_token = getattr(settings, "agent_token_chars_per_token", 4.0) or 4.0
+    tokens, estimated = stats.tokens(float(chars_per_token))
+    if tokens <= 0 and message is not None:
+        # 非流式模型不产生增量块：本轮没有可计时的输出，退化成按最终回答长度估算，
+        # 至少让 token 数可用（首字延迟与速度拿不到，前端因此不显示）。
+        tokens = math.ceil(len(text_of(message)) / max(float(chars_per_token), 0.1))
+        estimated = True
+    generation_ms = int(round(stats.generation_seconds * 1000))
+    first_token_ms = (
+        0
+        if stats.first_output_at is None
+        else int(round((stats.first_output_at - stats.started_at) * 1000))
+    )
+    per_second = round(tokens / (generation_ms / 1000), 1) if generation_ms > 0 else 0.0
+    return {
+        "stats": {
+            "message_id": str(getattr(message, "id", "") or ""),
+            "model": _model_label(message, context),
+            "output_tokens": tokens,
+            "estimated": estimated,
+            "first_token_ms": first_token_ms,
+            "generation_ms": generation_ms,
+            "tokens_per_second": per_second,
+        }
+    }
 
 
 def _truncation_of(state: Any, since: int) -> dict[str, Any]:

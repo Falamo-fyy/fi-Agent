@@ -14,6 +14,11 @@ import type {
   SkillsResponse,
   ToolsResponse,
   McpConfigResponse,
+  TracePage,
+  TracePartContent,
+  TraceQuery,
+  TraceRecordDetail,
+  TraceSessionSearch,
   WorkspaceFile,
   WorkspaceTree,
 } from './types'
@@ -39,6 +44,17 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     throw new Error(detail)
   }
   return (await response.json()) as T
+}
+
+/** 拼查询串：跳过 undefined / null / 空串，保持调用方写法简单。 */
+function queryString(params: object): string {
+  const search = new URLSearchParams()
+  for (const [key, value] of Object.entries(params as Record<string, unknown>)) {
+    if (value === undefined || value === null || value === '') continue
+    search.set(key, String(value))
+  }
+  const text = search.toString()
+  return text ? `?${text}` : ''
 }
 
 export const api = {
@@ -125,6 +141,23 @@ export const api = {
       method: 'PUT',
       body: JSON.stringify(document),
     }),
+
+  // 会话轨迹：before_seq 向前补页，after_seq 增量跟随；大 payload 走 part 接口按需加载。
+  trace: (id: string, params: TraceQuery = {}) =>
+    request<TracePage>(`/api/sessions/${encodeURIComponent(id)}/trace${queryString(params)}`),
+  traceRecord: (id: string, recordId: string) =>
+    request<TraceRecordDetail>(
+      `/api/sessions/${encodeURIComponent(id)}/trace/records/${encodeURIComponent(recordId)}`,
+    ),
+  tracePart: (id: string, recordId: string, part: string) =>
+    request<TracePartContent>(
+      `/api/sessions/${encodeURIComponent(id)}/trace/records/${encodeURIComponent(recordId)}` +
+        `/parts/${encodeURIComponent(part)}`,
+    ),
+  traceSearch: (id: string, q: string) =>
+    request<TraceSessionSearch>(
+      `/api/sessions/${encodeURIComponent(id)}/trace/search${queryString({ q })}`,
+    ),
 }
 
 /**
